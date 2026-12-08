@@ -1,0 +1,197 @@
+name: Build & Release
+
+# - Every push to main and every pull request: build + run unit tests.
+# - Pushing a tag like v1.2.0: build a Release app, package it as .dmg + .zip
+#   and publish a GitHub Release with the version taken from the tag.
+#
+#   git tag v1.2.0 && git push origin v1.2.0
+#
+# Signing: without secrets the app is ad-hoc signed (users must right-click →
+# Open the first time). Add these repository secrets to ship a Developer ID
+# signed + notarized build instead:
+#   MACOS_CERTIFICATE_P12       base64 of your "Developer ID Application" .p12
+#   MACOS_CERTIFICATE_PASSWORD  password of that .p12
+#   APPLE_TEAM_ID               e.g. D2ZJ4U99PG
+#   NOTARY_APPLE_ID             Apple ID email used for notarization
+#   NOTARY_PASSWORD             app-specific password for that Apple ID
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  PROJECT: SnapCut.xcodeproj
+  SCHEME: SnapCut
+  # Ad-hoc signing so CI never needs your Apple Development certificate.
+  ADHOC_SIGNING: CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=
+
+jobs:
+  build-and-test:
+    name: Build & test
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show toolchain
+        run: xcodebuild -version
+
+      - name: Build (Debug)
+        run: |
+          xcodebuild -project "$PROJECT" -scheme "$SCHEME" \
+            -configuration Debug -destination 'platform=macOS' \
+            $ADHOC_SIGNING build
+
+      - name: Unit tests
+        run: |
+          set -o pipefail
+          xcodebuild -project "$PROJECT" -scheme "$SCHEME" \
+            -destination 'platform=macOS' \
+            $ADHOC_SIGNING \
+            test -only-testing:SnapCutTests
+
+  release:
+    name: Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+      NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Resolve version
+        id: version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building SnapCut $VERSION (build ${{ github.run_number }})"
+
+      - name: Import Developer ID certificate
+        id: signing
+        run: |
+          if [ -z "$MACOS_CERTIFICATE_P12" ]; then
+            echo "No signing secrets — using ad-hoc signing."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PW="$(uuidgen)"
+          echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build Release app
+        run: |
+          set -o pipefail
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            SIGNING="CODE_SIGN_IDENTITY=Developer ID Application"
+            EXTRA=(CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$APPLE_TEAM_ID" "OTHER_CODE_SIGN_FLAGS=--timestamp")
+          else
+            SIGNING="CODE_SIGN_IDENTITY=-"
+            EXTRA=(CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=)
+          fi
+          xcodebuild -project "$PROJECT" -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            "$SIGNING" "${EXTRA[@]}" \
+            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            build
+          mkdir -p dist
+          cp -R "$RUNNER_TEMP/dd/Build/Products/Release/SnapCut.app" dist/
+          codesign --verify --deep --strict --verbose=2 dist/SnapCut.app
+
+      - name: Notarize
+        if: steps.signing.outputs.signed == 'true' && env.NOTARY_APPLE_ID != ''
+        run: |
+          ditto -c -k --keepParent dist/SnapCut.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$NOTARY_APPLE_ID" \
+            --password "$NOTARY_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple dist/SnapCut.app
+
+      - name: Package .zip and .dmg
+        id: package
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          ZIP="SnapCut-$VERSION.zip"
+          DMG="SnapCut-$VERSION.dmg"
+          ditto -c -k --keepParent dist/SnapCut.app "$ZIP"
+
+          STAGE="$RUNNER_TEMP/dmg"
+          mkdir -p "$STAGE"
+          cp -R dist/SnapCut.app "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "SnapCut $VERSION" -srcfolder "$STAGE" \
+            -ov -format UDZO "$DMG"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            codesign --sign "Developer ID Application" --timestamp "$DMG"
+          fi
+
+          shasum -a 256 "$ZIP" "$DMG" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES_FILE="$RUNNER_TEMP/notes.md"
+          if [ "${{ steps.signing.outputs.signed }}" != "true" ]; then
+            cat > "$NOTES_FILE" <<'EOF'
+          > **First launch:** this build is not notarized. Right-click SnapCut.app → **Open**, or run
+          > `xattr -dr com.apple.quarantine /Applications/SnapCut.app`.
+
+          EOF
+          else
+            : > "$NOTES_FILE"
+          fi
+          PRERELEASE=""
+          case "$GITHUB_REF_NAME" in *-*) PRERELEASE="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" \
+            "${{ steps.package.outputs.dmg }}" \
+            "${{ steps.package.outputs.zip }}" \
+            SHA256SUMS.txt \
+            --title "SnapCut ${{ steps.version.outputs.version }}" \
+            --notes-file "$NOTES_FILE" \
+            --generate-notes \
+            $PRERELEASE
+
+      - name: Clean up keychain
+        if: always() && steps.signing.outputs.signed == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
