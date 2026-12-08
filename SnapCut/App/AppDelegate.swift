@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var multiStepPanel: NSPanel?
     private var managementWindow: NSWindow?
     private var resignKeyObserver: NSObjectProtocol?
+    private var multiStepResizeObserver: NSObjectProtocol?
 
     private(set) var vault: VaultManager!
     private let multiStepCoordinator = MultiStepCoordinator()
@@ -44,8 +45,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func installHotkey() {
         HotkeyService.shared.register(binding: hotkeyPreference.binding) { [weak self] in
-            self?.toggleSearch()
+            self?.handleHotkey()
         }
+    }
+
+    /// While a multi-step snippet is in progress, the hotkey advances to the
+    /// next step (copy + paste) instead of opening search.
+    private func handleHotkey() {
+        if multiStepCoordinator.snippet != nil, multiStepPanel?.isVisible == true {
+            // The user may have switched apps since the last step (e.g. into
+            // Terminal) — paste into wherever they are now.
+            PasteService.shared.rememberFrontmostApp()
+            advanceMultiStep()
+        } else {
+            toggleSearch()
+        }
+    }
+
+    private func advanceMultiStep() {
+        if multiStepCoordinator.advance() {
+            PasteService.shared.returnAndPaste()
+        } else {
+            closeMultiStep()
+        }
+    }
+
+    private func closeMultiStep() {
+        multiStepPanel?.orderOut(nil)
+        multiStepCoordinator.reset()
     }
 
     // MARK: - Public actions (called from MenuBarExtra)
@@ -160,12 +187,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         multiStepPanel = panel
         let view = MultiStepOverlay(
             coordinator: multiStepCoordinator,
-            onStepCopied: {
-                PasteService.shared.returnAndPaste()
+            hotkeyDisplay: hotkeyPreference.binding.display,
+            onNext: { [weak self] in
+                self?.advanceMultiStep()
             },
             onClose: { [weak self] in
-                self?.multiStepCoordinator.reset()
-                panel.orderOut(nil)
+                self?.closeMultiStep()
             }
         )
         .snapCutLocale(localeSettings)
@@ -176,6 +203,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             material: .hudWindow,
             hosting: NSHostingView(rootView: view)
         )
+        // Size the panel to its new content *before* positioning, otherwise
+        // the frame left over from the previous run puts it in the wrong spot.
+        if let content = panel.contentView {
+            content.layoutSubtreeIfNeeded()
+            let fitting = content.fittingSize
+            if fitting.width > 0, fitting.height > 0 {
+                panel.setContentSize(fitting)
+            }
+        }
         positionBottomTrailing(panel)
         panel.orderFrontRegardless()
         // First step is already on the clipboard — drop it into the previous app.
@@ -192,6 +228,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configure(panel)
         // Clicking "Next" must not steal keyboard focus from the app we paste into.
         panel.becomesKeyOnlyIfNeeded = true
+        // Height changes between steps; AppKit keeps the top edge fixed, which
+        // makes the overlay drift. Re-pin it to the bottom corner on resize.
+        multiStepResizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard panel.isVisible else { return }
+                self?.positionBottomTrailing(panel)
+            }
+        }
         return panel
     }
 

@@ -65,6 +65,13 @@ final class PasteService {
                 }
                 try? await Task.sleep(for: .milliseconds(20))
             }
+            // When triggered from the hotkey the user is still holding ⌥ —
+            // wait for modifiers to be released so the target sees a clean ⌘V.
+            for _ in 0..<50 {
+                let flags = CGEventSource.flagsState(.combinedSessionState)
+                if flags.isDisjoint(with: [.maskAlternate, .maskShift, .maskControl, .maskCommand]) { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
             try? await Task.sleep(for: .milliseconds(60))
             Self.postCommandV()
         }

@@ -2,7 +2,8 @@ import SwiftUI
 
 struct MultiStepOverlay: View {
     @Bindable var coordinator: MultiStepCoordinator
-    var onStepCopied: () -> Void = {}
+    var hotkeyDisplay: String
+    var onNext: () -> Void
     var onClose: () -> Void
 
     @Environment(\.layoutDirection) private var layoutDirection
@@ -61,23 +62,30 @@ struct MultiStepOverlay: View {
     }
 
     private var actionRow: some View {
-        Button {
-            if coordinator.advance() {
-                onStepCopied()
-            } else {
-                coordinator.reset()
-                onClose()
+        VStack(spacing: 6) {
+            Button {
+                onNext()
+            } label: {
+                HStack(spacing: 6) {
+                    Text(coordinator.isLast ? "Done" : "Next step")
+                    Image(systemName: arrowSymbol)
+                }
+                .frame(maxWidth: .infinity)
             }
-        } label: {
-            HStack(spacing: 6) {
-                Text(coordinator.isLast ? "Done" : "Next step")
-                Image(systemName: arrowSymbol)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .keyboardShortcut(.return, modifiers: [])
+
+            HStack(spacing: 8) {
+                Text(coordinator.isLast ? "Press \(hotkeyDisplay) to finish" : "Press \(hotkeyDisplay) for the next step")
+                Spacer()
+                Button("Cancel", action: onClose)
+                    .buttonStyle(.borderless)
+                    .keyboardShortcut(.cancelAction)
             }
-            .frame(maxWidth: .infinity)
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
-        .keyboardShortcut(.return, modifiers: [])
     }
 
     private var arrowSymbol: String {
